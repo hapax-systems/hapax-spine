@@ -1064,6 +1064,24 @@ class QuotaMeasurement(StrictModel):
 
 
 class QuotaSnapshot(QuotaMeasurement):
+    # Pool identity is measurement evidence, never additional admission capacity.
+    pool_binding_ref: str | None = Field(
+        default=None, strict=True, pattern=r"^entitlement:[0-9a-f]{64}$"
+    )
+    pool_policy_digest: str | None = Field(default=None, strict=True, pattern=r"^[0-9a-f]{64}$")
+    cohort: str | None = Field(default=None, strict=True, pattern=r"^[a-z][a-z0-9_.-]{0,95}$")
+    credit_expires_at: datetime | None = None
+    payg_fallback_allowed: bool = False
+
+    @model_validator(mode="before")
+    @classmethod
+    def _no_entitlement_payg(cls, value: Any) -> Any:
+        if isinstance(value, dict) and value.get("payg_fallback_allowed", False) is not False:
+            raise ValueError(
+                "entitlement PAYG forbidden; next action: restore included-only policy"
+            )
+        return value
+
     quota_snapshot_schema: Literal[1, 2] = 1
     capacity_id: str = "legacy.unmeasured"
     reason_code: str | None = "legacy_binary_snapshot"
@@ -1088,6 +1106,16 @@ class QuotaSnapshot(QuotaMeasurement):
 
     @model_validator(mode="after")
     def _quota_snapshot_contract(self) -> Self:
+        bindings = (self.pool_binding_ref, self.pool_policy_digest, self.cohort)
+        if any(v is not None for v in bindings):
+            if not all(bindings) or self.admission_compatible or self.route_id is not None:
+                raise ValueError(
+                    "entitlement pool evidence is non-admitting; next action: retain a complete measurement-only binding"
+                )
+        if self.credit_expires_at is not None and self.credit_expires_at.utcoffset() is None:
+            raise ValueError(
+                "entitlement credit expiry must be timezone-aware; next action: retain the source timezone"
+            )
         _require_aware(self.captured_at, "captured_at")
         if self.route_id is None and self.admission_compatible:
             raise ValueError("an undeclared capacity cannot carry route admission")
