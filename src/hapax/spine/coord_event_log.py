@@ -218,6 +218,31 @@ class ReplayResult:
 
 
 @dataclass(frozen=True)
+class ForwardPage:
+    """One ordered page of a forward paged read over the coordination log.
+
+    ``after_sequence`` is the exclusive cursor the page was read from;
+    ``next_after_sequence`` is the cursor for the next page — the page's last
+    event sequence, or ``after_sequence`` unchanged when the page is empty.
+    ``exhausted`` is True only when proven: a short SQLite page (the SQL bound
+    stopped the scan) or an absent database. The mirror never claims
+    exhaustion — a short or empty mirror page is honestly dark (degraded, with
+    errors), because the mirror can be missing events the database has.
+    Consumer loop: keep paging while a page has events and ``exhausted`` is
+    False, passing ``next_after_sequence`` as the next ``after_sequence``; an
+    empty or exhausted page ends the pass.
+    """
+
+    events: tuple[CoordEvent, ...]
+    source: Literal["sqlite", "jsonl_mirror"]
+    after_sequence: int
+    next_after_sequence: int
+    exhausted: bool
+    degraded: bool = False
+    errors: tuple[str, ...] = ()
+
+
+@dataclass(frozen=True)
 class SpoolIngestResult:
     """Result of draining fail-open spool intents into the canonical log."""
 
@@ -486,6 +511,77 @@ class CoordEventLog:
             events=tuple(events), source="jsonl_mirror", degraded=True, errors=tuple(errors)
         )
 
+    def read_forward_page(
+        self, *, after_sequence: int = 0, limit: int, fail_open: bool = False
+    ) -> ForwardPage:
+        """Ordered forward page strictly after the cursor, ascending, bounded.
+
+        The SQLite leg bounds materialization in SQL, so at most one page is
+        ever in memory; a short page, or a missing database, proves exhaustion.
+        On SQLite failure, ``fail_open=True`` falls back to the JSONL mirror,
+        streaming one line at a time and stopping after ``limit`` events, so
+        the bound holds there too. The mirror page is reported degraded with
+        the failure and per-line errors, never as exhausted — the mirror can
+        be missing events the database has, so a short or empty mirror page is
+        dark, not the end. Mirror lines require an integer ``sequence`` (the
+        continuation cursor depends on it), so an unsequenced line is reported
+        as malformed and skipped where a full mirror replay would include it.
+        Nonpositive ``limit`` is refused: a zero-size page cannot honestly
+        report exhaustion.
+        """
+        if limit < 1:
+            raise ValueError("limit must be a positive integer")
+        try:
+            return self._read_forward_page_sqlite(after_sequence=after_sequence, limit=limit)
+        except Exception as exc:
+            if not fail_open:
+                raise CoordEventLogError(
+                    f"coord forward read failed: {exc}; inspect ledger {self.db_path}"
+                ) from exc
+            errors = [f"sqlite_replay_failed:{type(exc).__name__}:{exc}"]
+        events: list[CoordEvent] = []
+        try:
+            with self.jsonl_path.open(encoding="utf-8") as stream:
+                for lineno, line in enumerate(stream, 1):
+                    if len(events) == limit:
+                        break
+                    if not line.strip():
+                        continue
+                    try:
+                        record = json.loads(line)
+                        if not isinstance(record, dict):
+                            raise ValueError("mirror line is not a JSON object")
+                        sequence = record.get("sequence")
+                        if isinstance(sequence, bool) or not isinstance(sequence, int):
+                            raise ValueError("mirror line lacks integer sequence")
+                        if sequence <= after_sequence:
+                            continue
+                        event = CoordEvent.from_record(record)
+                    except (
+                        ValueError,
+                        TypeError,
+                        KeyError,
+                        AttributeError,
+                        OverflowError,
+                    ) as line_exc:
+                        errors.append(
+                            f"{self.jsonl_path}: line {lineno}: "
+                            f"{type(line_exc).__name__}: {line_exc}"
+                        )
+                        continue
+                    events.append(event)
+        except OSError as exc:
+            errors.append(f"jsonl_mirror_unavailable:{type(exc).__name__}:{exc}")
+        return ForwardPage(
+            events=tuple(events),
+            source="jsonl_mirror",
+            after_sequence=after_sequence,
+            next_after_sequence=events[-1].sequence if events else after_sequence,
+            exhausted=False,
+            degraded=True,
+            errors=tuple(errors),
+        )
+
     def ingest_spool(self) -> SpoolIngestResult:
         """Drain fail-open spool intents into the canonical log (daemon boot path).
 
@@ -735,6 +831,33 @@ class CoordEventLog:
         except OSError as exc:
             return (f"jsonl_mirror_failed:{type(exc).__name__}:{exc}",)
         return ()
+
+    def _read_forward_page_sqlite(self, *, after_sequence: int, limit: int) -> ForwardPage:
+        if not self.db_path.exists():
+            return ForwardPage(
+                events=(),
+                source="sqlite",
+                after_sequence=after_sequence,
+                next_after_sequence=after_sequence,
+                exhausted=True,
+            )
+        events: list[CoordEvent] = []
+        with sqlite3.connect(self.db_path) as conn:
+            for sequence, canonical_json in conn.execute(
+                "SELECT sequence, canonical_json FROM coord_events "
+                "WHERE sequence > ? ORDER BY sequence LIMIT ?",
+                (after_sequence, limit),
+            ):
+                record = json.loads(str(canonical_json))
+                record.setdefault("sequence", sequence)
+                events.append(CoordEvent.from_record(record))
+        return ForwardPage(
+            events=tuple(events),
+            source="sqlite",
+            after_sequence=after_sequence,
+            next_after_sequence=events[-1].sequence if events else after_sequence,
+            exhausted=len(events) < limit,
+        )
 
     def _replay_sqlite(self, *, since_sequence: int = 0) -> list[CoordEvent]:
         if not self.db_path.exists():
@@ -1132,6 +1255,7 @@ __all__ = [
     "DirectLaneWriteError",
     "DuplicateEventError",
     "Foldable",
+    "ForwardPage",
     "GRANT_DIR_ENV",
     "GRANT_KEY_ENV",
     "ProvisionResult",
